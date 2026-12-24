@@ -300,7 +300,7 @@ def build_snapshot(region, feeds, zones, now, gis_zones=None):
 
 
 def save_snapshot(root, region, data_type, now, payload):
-    path = root / region / data_type / now.strftime("%Y/%m/%d/%Y%m%d-%H%MUTC.json")
+    path = root / f"region-{region}" / data_type / now.strftime("%Y/%m/%d/%Y%m%d-%H%MUTC.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         # Keep the first complete observation for the minute. A later complete
