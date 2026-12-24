@@ -315,6 +315,31 @@ def save_snapshot(root, region, data_type, now, payload):
     print(f"Saved {path} ({len(payload['features'])} alerts)")
 
 
+def update_alert_index(root, regions):
+    """Publish available snapshot paths, including existing historical files."""
+    for region in regions:
+        directory = root / f"region-{region}" / "alerts"
+        if not directory.exists():
+            continue
+        paths = []
+        for path in directory.glob("*/*/*/*UTC.json"):
+            relative = path.relative_to(directory).as_posix()
+            try:
+                stamp = datetime.strptime(path.name, "%Y%m%d-%H%MUTC.json")
+            except ValueError:
+                continue
+            if relative == stamp.strftime("%Y/%m/%d/%Y%m%d-%H%MUTC.json"):
+                paths.append(relative)
+        payload = json.dumps({"schemaVersion": 1, "snapshots": sorted(paths)}, separators=(",", ":")) + "\n"
+        index = directory / "index.json"
+        if index.exists() and index.read_text(encoding="utf-8") == payload:
+            continue
+        tmp = index.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(index)
+        print(f"Indexed {len(paths)} snapshots: {index}")
+
+
 def collect_alerts(root, now, regions):
     states = sorted({state for region in regions for state in REGIONS[region][1]})
     feeds, errors = fetch_many(states, get_state)
@@ -358,7 +383,11 @@ def main():
     parser.add_argument("--types", nargs="+", choices=COLLECTORS, default=list(COLLECTORS))
     parser.add_argument("--regions", nargs="+", choices=REGIONS, default=list(REGIONS))
     parser.add_argument("--output-dir", type=Path, default=ROOT)
+    parser.add_argument("--index-only", action="store_true", help="Refresh indexes without collecting data")
     args = parser.parse_args()
+    if args.index_only:
+        update_alert_index(args.output_dir, args.regions)
+        return 0
     now = utc_now()
     ok = True
     for data_type in dict.fromkeys(args.types):
@@ -367,6 +396,8 @@ def main():
         except Exception as exc:
             print(f"ERROR collecting {data_type}: {exc}", file=sys.stderr)
             ok = False
+    if "alerts" in args.types:
+        update_alert_index(args.output_dir, args.regions)
     return 0 if ok else 1
 
 
