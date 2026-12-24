@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
-"""Archive Hazard Watch data in UTC-timestamped snapshots (Python 3.10+, stdlib only)."""
+"""Archive Hazard Watch data in UTC-timestamped snapshots (Python 3.10+)."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 NWS = "https://api.weather.gov"
+# Official NWS public forecast-zone boundaries, effective April 16, 2026.
+# Update the URL, checksum and Actions cache key together for new editions.
+# https://www.weather.gov/gis/publiczones
+PUBLIC_ZONE_ZIP = "z_16ap26.zip"
+PUBLIC_ZONE_URL = f"https://www.weather.gov/source/gis/Shapefiles/WSOM/{PUBLIC_ZONE_ZIP}"
+PUBLIC_ZONE_MD5 = "004dc6501dc3d50e7b36652cb9d02bd3"
+ZONE_CACHE = Path.home() / ".cache" / "hazard-watch-data"
 HEADERS = {
     "User-Agent": "Hazard Watch Data (https://github.com/liaofanlin/hazard-watch-data)",
     "Accept": "application/geo+json",
@@ -158,7 +169,75 @@ def get_zone(url):
     return geometry
 
 
-def build_snapshot(region, feeds, zones, now):
+def public_zone_archive():
+    """Download on demand; reuse an intact, versioned official GIS archive."""
+    def valid(path):
+        if not path.is_file():
+            return False
+        digest = hashlib.md5(usedforsecurity=False)
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == PUBLIC_ZONE_MD5
+
+    ZONE_CACHE.mkdir(parents=True, exist_ok=True)
+    path = ZONE_CACHE / PUBLIC_ZONE_ZIP
+    if valid(path):
+        return path
+    tmp = path.with_suffix(".download")
+    try:
+        request = Request(PUBLIC_ZONE_URL, headers={"User-Agent": HEADERS["User-Agent"]})
+        with urlopen(request, timeout=90) as response, tmp.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        if not valid(tmp):
+            raise ValueError("NWS GIS archive checksum mismatch")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def public_zone_fallback(urls):
+    """Recover only exact public forecast-zone UGCs, not county approximations."""
+    by_id = {}
+    for url in urls:
+        match = re.fullmatch(
+            r"https://api\.weather\.gov/zones/(?:forecast|public)/([A-Z]{2}Z[0-9]{3})",
+            url,
+        )
+        if match:
+            by_id.setdefault(match[1], []).append(url)
+    if not by_id:
+        return {}
+
+    import shapefile  # pyshp; installed by Actions, only needed for fallback
+
+    result = {}
+    with ZipFile(public_zone_archive()) as archive:
+        shp_files = [name for name in archive.namelist() if name.lower().endswith(".shp")]
+        if len(shp_files) != 1:
+            raise ValueError("Expected one public-zone shapefile")
+        stem = shp_files[0][:-4]
+        names = {name.lower(): name for name in archive.namelist()}
+        def component(ext):
+            return BytesIO(archive.read(names[(stem + ext).lower()]))
+        with shapefile.Reader(shp=component(".shp"), shx=component(".shx"),
+                              dbf=component(".dbf"), encodingErrors="replace") as reader:
+            for record in reader.iterRecords():
+                fields = record.as_dict()
+                zone_id = f"{str(fields['STATE']).strip()}Z{str(fields['ZONE']).strip().zfill(3)}"
+                if zone_id not in by_id:
+                    continue
+                geometry = reader.shape(record.oid).__geo_interface__
+                if not polygons(geometry):
+                    continue
+                for url in by_id[zone_id]:
+                    result[url] = geometry
+    return result
+
+
+def build_snapshot(region, feeds, zones, now, gis_zones=None):
+    gis_zones = gis_zones or set()
     bbox, states, codes = REGIONS[region]
     fips = set(codes.split())
     # Deduplicate alerts issued for multiple states.
@@ -175,9 +254,11 @@ def build_snapshot(region, feeds, zones, now):
         geometry = feature.get("geometry")
         county = county_matches(feature, fips)
         missing = []
+        gis_used = []
         if not polygons(geometry):
             urls = feature["properties"].get("affectedZones") or []
             missing = [url for url in urls if url not in zones]
+            gis_used = sorted(set(urls) & gis_zones)
             merged = [p for url in urls if url in zones for p in polygons(zones[url])]
             geometry = {"type": "MultiPolygon", "coordinates": merged} if merged else None
             # A failed zone could potentially intersect this region. Flag uncertainty
@@ -192,7 +273,10 @@ def build_snapshot(region, feeds, zones, now):
                 "geometry": geometry,
                 "archive": {
                     "geometrySource": "nws-alert" if polygons(feature.get("geometry")) else
+                                      "nws-zones-gis" if gis_used else
                                       "nws-zones" if geometry else "unavailable",
+                    **({"gisZoneUrls": gis_used, "gisZoneDataset": PUBLIC_ZONE_ZIP,
+                        "gisZoneDatasetUrl": PUBLIC_ZONE_URL} if gis_used else {}),
                     "geometryIncomplete": incomplete,
                     "sourceStates": sorted(source_states[alert_id]),
                 },
@@ -242,17 +326,26 @@ def collect_alerts(root, now, regions):
         if is_public(feature) and is_unexpired(feature, now) and not polygons(feature.get("geometry"))
         for url in feature["properties"].get("affectedZones") or []
     })
-    zones, _ = fetch_many(urls, get_zone, workers=6)
+    zones, zone_errors = fetch_many(urls, get_zone, workers=6)
+    gis = {}
+    if zone_errors:
+        try:
+            gis = public_zone_fallback(zone_errors)
+            zones.update(gis)
+            print(f"Recovered {len(gis)} zone geometries from official NWS GIS")
+        except Exception as exc:
+            print(f"WARNING: NWS GIS fallback unavailable: {exc}", file=sys.stderr)
     failed = bool(errors)
     for region in regions:
         if region not in eligible:
             print(f"Skipping {region}: incomplete state feeds", file=sys.stderr)
             continue
-        payload = build_snapshot(region, feeds, zones, now)
+        payload = build_snapshot(region, feeds, zones, now, set(gis))
         save_snapshot(root, region, "alerts", now, payload)
         if payload["archive"]["geometryIncomplete"]:
-            print(f"WARNING: {region}: incomplete zone geometry", file=sys.stderr)
-            failed = True
+            # Preserve the quality flag but do not fail a saved snapshot solely
+            # because one or more polygons are missing.
+            print(f"::warning::{region}: incomplete zone geometry", file=sys.stderr)
     return not failed
 
 
