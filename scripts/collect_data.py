@@ -375,7 +375,9 @@ def collect_alerts(root, now, regions):
 
 
 # Register additional collectors here (e.g. power-outages, wildfires).
-COLLECTORS = {"alerts": collect_alerts}
+from collect_gauges import collect_gauges
+
+COLLECTORS = {"alerts": collect_alerts, "gauges": collect_gauges}
 
 
 def main():
