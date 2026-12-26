@@ -282,8 +282,19 @@ def collect_outage_summary(root, now, regions):
             update_index(directory)
             print(f"Saved {path} ({payload['totalCustomers']} reported customers)")
             if payload["archive"]["partial"]:
-                print(f"::warning::{region}: outage summary has missing county reports")
-            if payload["countyTotalsUnavailableStates"]:
+                archive = payload["archive"]
+                missing_states = payload["countyTotalsUnavailableStates"]
+                print(
+                    f"::warning::{region}: outage summary has missing county reports "
+                    f"({archive['reportedCountyCount']}/{archive['expectedCountyCount']} reported; "
+                    f"states without regional reports: {', '.join(missing_states) or 'none'})"
+                )
+            failed_states = [
+                state for state in required_states(region) if state not in feeds
+            ]
+            if failed_states:
+                print(f"::error::{region}: outage feed failed for {', '.join(failed_states)}",
+                      file=sys.stderr)
                 success = False
         except Exception as exc:
             success = False
