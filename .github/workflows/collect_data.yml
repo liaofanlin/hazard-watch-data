@@ -2,7 +2,7 @@ name: Collect Hazard Watch Data
 
 on:
   schedule:
-    - cron: '5 */2 * * *'
+    - cron: '5 */3 * * *'
   workflow_dispatch:
 
 permissions:
