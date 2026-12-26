@@ -376,8 +376,10 @@ def collect_alerts(root, now, regions):
 
 # Register additional collectors here (e.g. power-outages, wildfires).
 from collect_gauges import collect_gauges
+from collect_outage_summary import collect_outage_summary, DATA_TYPE, update_index as update_outage_index
 
-COLLECTORS = {"alerts": collect_alerts, "gauges": collect_gauges}
+# Fetch the fast outage snapshot first, before potentially slow gauge enrichment.
+COLLECTORS = {DATA_TYPE: collect_outage_summary, "alerts": collect_alerts, "gauges": collect_gauges}
 
 
 def main():
@@ -389,6 +391,10 @@ def main():
     args = parser.parse_args()
     if args.index_only:
         update_alert_index(args.output_dir, args.regions)
+        for region in args.regions:
+            directory = args.output_dir / f"region-{region}" / DATA_TYPE
+            if directory.exists():
+                update_outage_index(directory)
         return 0
     now = utc_now()
     ok = True

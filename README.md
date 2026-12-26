@@ -14,7 +14,9 @@ Historical data archive for Hazard Watch.
 The initial focus is on archiving active NOAA/NWS weather
 watches, warnings, and advisories for all four regions.
 
-Data will be collected hourly using GitHub Actions.
+Alerts, river gauges and power outage summaries are collected together by
+the existing GitHub Actions workflow (currently every three hours). Manual
+runs collect all layers. Actual collection times can differ from the schedule.
 All timestamps will use UTC.
 
 Additional hazard data may be included in the future.
@@ -45,3 +47,28 @@ retrieval times are recorded separately.
 Capturing every gauge's stageflow increases NWPS requests, GitHub Actions
 runtime, and archive volume. Monitor collection duration and repository growth;
 a lower collection frequency may be preferable to the 15-minute trial schedule.
+
+### Power outage summary snapshots
+
+`region-<region>/power-outage-summary/YYYY/MM/DD/YYYYMMDD-HHMMUTC.json`
+contains the same independent Power Out Map county summary used by the live
+Hazard Watch sites (22 Colorado, 69 DC/Baltimore, 10 Bay Area, 7 SoCal
+counties). The California state feed is shared between the two regions.
+No incident locations, polygons, PSPS or utility detail data are collected.
+The JSON preserves the live summary fields `totalCustomers`, `byCounty`,
+`countyMarkers`, source update time, unavailable states and state coverage.
+The additional `counties` list includes explicitly reported zero counts.
+Missing county reports are never filled with zero; partial snapshots have
+`archive.partial` and `archive.missingCountyFips`. If no configured counties
+are reported, the snapshot is skipped. State coverage is statewide and not
+a guarantee of complete county reporting. Counts represent whole counties,
+not just the portion inside the map. Individual state retrieval/update times
+are recorded in `archive`; archive paths use collection-run UTC time.
+The first saved snapshot for a minute is retained. Each region has an
+`index.json` listing the available snapshot paths.
+
+Run just the outage collector locally without writing to the repository:
+
+```bash
+python3 scripts/collect_data.py --types power-outage-summary --output-dir /tmp/hazard-watch-outage-test
+```
