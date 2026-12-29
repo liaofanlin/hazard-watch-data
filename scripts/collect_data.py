@@ -4,34 +4,26 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-import hashlib
-from io import BytesIO
 import json
 from pathlib import Path
 import re
-import shutil
+import math
 import sys
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
-from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 NWS = "https://api.weather.gov"
-# Official NWS public forecast-zone boundaries, effective April 16, 2026.
-# Update the URL, checksum and Actions cache key together for new editions.
-# https://www.weather.gov/gis/publiczones
-PUBLIC_ZONE_ZIP = "z_16ap26.zip"
-PUBLIC_ZONE_URL = f"https://www.weather.gov/source/gis/Shapefiles/WSOM/{PUBLIC_ZONE_ZIP}"
-PUBLIC_ZONE_MD5 = "004dc6501dc3d50e7b36652cb9d02bd3"
-ZONE_CACHE = Path.home() / ".cache" / "hazard-watch-data"
+# Same operational NWS reference map as hazard-watch/src/lib/api/nwsZoneGis.ts.
+GIS_BASE = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/MapServer"
 HEADERS = {
     "User-Agent": "Hazard Watch Data (https://github.com/liaofanlin/hazard-watch-data)",
     "Accept": "application/geo+json",
 }
 # Bounds (west, south, east, north), state feeds, and county SAME codes
-# from hazard-watch/src/lib/region.ts. Archive all public event types.
+# from hazard-watch/src/lib/region.ts. Match the live site's region filters.
 REGIONS = {
     "denver-boulder": (
         (-107, 38.55, -102, 41.05), ("CO",),
@@ -50,12 +42,27 @@ REGIONS = {
         "006001 006013 006041 006055 006075 006081 006085 006087 006095 006097",
     ),
 }
-STATE_FIPS = {"CA": "06", "CO": "08", "PA": "42", "NJ": "34", "DE": "10",
+STATE_FIPS = {"CA": "06", "PA": "42", "NJ": "34", "DE": "10",
               "MD": "24", "DC": "11", "VA": "51", "WV": "54"}
 TEST_EVENTS = re.compile(
     r"^(test message|test alert|required weekly test|required monthly test|"
     r"national periodic test|practice/demo warning|exercise message)$", re.I
 )
+
+# Keep these rules in sync with hazard-watch/src/lib/api/nws.ts.
+BBOX_REGIONS = {"denver-boulder", "dc-baltimore", "bay-area"}
+UGC_REGIONS = {"dc-baltimore", "bay-area"}
+WATER_EVENTS = re.compile(r"flood|hydrologic|coastal|surf|tsunami|surge|rain", re.I)
+INLAND_FLOOD_EVENTS = re.compile(r"^(?:(?:flash |areal )?flood\b|hydrologic\b)", re.I)
+COLORADO_WEATHER_EVENTS = [
+    re.compile(pattern, re.I) for pattern in (
+        r"^(?:red flag warning|fire weather watch)$",
+        r"^(?:winter storm|winter weather|blizzard|snow squall|ice storm|freezing rain|blowing snow|heavy snow) (?:warning|watch|advisory)$",
+        r"^(?:severe thunderstorm|tornado) (?:warning|watch)$",
+        r"^(?:high wind|extreme wind|wind) (?:warning|watch|advisory)$",
+        r"^(?:extreme heat|excessive heat|heat|extreme cold|cold weather|wind chill|hard freeze|freeze|frost) (?:warning|watch|advisory)$",
+    )
+]
 
 
 def utc_now():
@@ -64,7 +71,11 @@ def utc_now():
 
 def get_json(url):
     parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc != "api.weather.gov":
+    is_gis_query = (
+        parsed.netloc == "mapservices.weather.noaa.gov"
+        and parsed.path in {urlparse(GIS_BASE).path + f"/{layer}/query" for layer in (8, 9)}
+    )
+    if parsed.scheme != "https" or (parsed.netloc != "api.weather.gov" and not is_gis_query):
         raise ValueError(f"Unexpected NWS URL: {url}")
     for attempt in range(3):
         try:
@@ -107,7 +118,7 @@ def is_public(feature):
 
 def is_unexpired(feature, now):
     p = feature["properties"]
-    ends = p.get("ends") or p.get("expires")
+    ends = p.get("ends") if p.get("ends") is not None else p.get("expires")
     if ends:
         try:
             return datetime.fromisoformat(ends.replace("Z", "+00:00")) > now
@@ -117,13 +128,28 @@ def is_unexpired(feature, now):
 
 
 def polygons(geometry):
-    if not geometry:
+    if not isinstance(geometry, dict):
         return []
     if geometry.get("type") == "Polygon":
-        return [geometry["coordinates"]]
+        return [geometry.get("coordinates")]
     if geometry.get("type") == "MultiPolygon":
-        return geometry["coordinates"]
+        return geometry.get("coordinates") or []
     return []
+
+
+def is_zone_geometry(geometry):
+    """Same structural checks as the live site; do not repair or simplify."""
+    parts = polygons(geometry)
+    def valid_point(point):
+        return (isinstance(point, (list, tuple)) and len(point) >= 2
+                and all(type(n) in (int, float) and math.isfinite(n) and abs(n) <= limit
+                        for n, limit in zip(point[:2], (180, 90))))
+    return (isinstance(parts, (list, tuple)) and bool(parts)
+            and all(isinstance(part, (list, tuple)) and part
+                    and all(isinstance(ring, (list, tuple)) and len(ring) >= 4
+                            and all(valid_point(point) for point in ring)
+                            for ring in part)
+                    for part in parts))
 
 
 def overlaps(geometry, bbox):
@@ -137,15 +163,57 @@ def overlaps(geometry, bbox):
     return False
 
 
-def county_matches(feature, fips):
+def touches_region(geometry, bbox):
+    west, south, east, north = bbox
+    return any(west <= point[0] <= east and south <= point[1] <= north
+               for polygon in polygons(geometry) for ring in polygon for point in ring)
+
+
+def county_matches(feature, fips, region):
     geocode = feature["properties"].get("geocode") or {}
     if set(geocode.get("SAME") or []) & fips:
         return True
+    if region not in UGC_REGIONS:
+        return False
     for code in geocode.get("UGC") or []:
         match = re.fullmatch(r"([A-Z]{2})C(\d{3})", code)
         if match and match[1] in STATE_FIPS and f"0{STATE_FIPS[match[1]]}{match[2]}" in fips:
             return True
     return False
+
+
+def relevant_alerts(region, feeds):
+    """Deduplicate by newest state fetch, then apply the live pre-geometry filters."""
+    bbox, states, codes = REGIONS[region]
+    fips = set(codes.split())
+    by_id, source_states = {}, {}
+    for state in states:
+        features, fetched_at = feeds[state]
+        for feature in features:
+            alert_id = feature["properties"]["id"]
+            sources = source_states.setdefault(alert_id, [])
+            if state not in sources:
+                sources.append(state)
+            previous = by_id.get(alert_id)
+            if previous is None or fetched_at >= previous[1]:
+                by_id[alert_id] = (feature, fetched_at)
+
+    relevant = []
+    for alert_id, (feature, _) in by_id.items():
+        if not is_public(feature):
+            continue
+        event = feature["properties"]["event"]
+        geometry = feature.get("geometry")
+        if region in UGC_REGIONS:
+            keep = not is_zone_geometry(geometry) or overlaps(geometry, bbox)
+        elif region == "socal":
+            keep = county_matches(feature, fips, region) and WATER_EVENTS.search(event)
+        else:
+            keep = INLAND_FLOOD_EVENTS.search(event) or any(
+                pattern.search(event) for pattern in COLORADO_WEATHER_EVENTS)
+        if keep:
+            relevant.append((feature, source_states[alert_id]))
+    return relevant
 
 
 def fetch_many(keys, getter, workers=4):
@@ -164,121 +232,110 @@ def fetch_many(keys, getter, workers=4):
 
 def get_zone(url):
     geometry = get_json(url).get("geometry")
-    if not polygons(geometry):
-        raise ValueError("No polygon geometry in zone response")
+    if not is_zone_geometry(geometry):
+        raise ValueError("No valid polygon geometry in zone response")
     return geometry
 
 
-def public_zone_archive():
-    """Download on demand; reuse an intact, versioned official GIS archive."""
-    def valid(path):
-        if not path.is_file():
-            return False
-        digest = hashlib.md5(usedforsecurity=False)
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest() == PUBLIC_ZONE_MD5
-
-    ZONE_CACHE.mkdir(parents=True, exist_ok=True)
-    path = ZONE_CACHE / PUBLIC_ZONE_ZIP
-    if valid(path):
-        return path
-    tmp = path.with_suffix(".download")
-    try:
-        request = Request(PUBLIC_ZONE_URL, headers={"User-Agent": HEADERS["User-Agent"]})
-        with urlopen(request, timeout=90) as response, tmp.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        if not valid(tmp):
-            raise ValueError("NWS GIS archive checksum mismatch")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return path
+def gis_zone_key(url):
+    match = re.fullmatch(r"https://api\.weather\.gov/zones/(forecast|public|fire)/([A-Z]{2})Z(\d{3})", url)
+    return (9 if match[1] == "fire" else 8, match[2] + match[3]) if match else None
 
 
-def public_zone_fallback(urls):
-    """Recover only exact public forecast-zone UGCs, not county approximations."""
-    by_id = {}
-    for url in urls:
-        match = re.fullmatch(
-            r"https://api\.weather\.gov/zones/(?:forecast|public)/([A-Z]{2}Z[0-9]{3})",
-            url,
-        )
-        if match:
-            by_id.setdefault(match[1], []).append(url)
-    if not by_id:
-        return {}
+def gis_zone_query(layer, ids):
+    if layer not in (8, 9) or not 1 <= len(ids) <= 32 or any(
+        not re.fullmatch(r"[A-Z]{2}\d{3}", zone_id) for zone_id in ids
+    ):
+        raise ValueError("Invalid NWS GIS zone query")
+    params = {
+        "where": "state_zone IN (" + ",".join("'" + zone_id + "'" for zone_id in ids) + ")",
+        "outFields": "state_zone",
+        "returnGeometry": "true",
+        "outSR": "4326",
+        "f": "geojson",
+    }
+    return f"{GIS_BASE}/{layer}/query?{urlencode(params)}"
 
-    import shapefile  # pyshp; installed by Actions, only needed for fallback
 
+def read_gis_zone_response(feed, ids):
+    if not isinstance(feed, dict) or feed.get("type") != "FeatureCollection" or not isinstance(feed.get("features"), list):
+        raise ValueError("Invalid NWS GIS zone response")
     result = {}
-    with ZipFile(public_zone_archive()) as archive:
-        shp_files = [name for name in archive.namelist() if name.lower().endswith(".shp")]
-        if len(shp_files) != 1:
-            raise ValueError("Expected one public-zone shapefile")
-        stem = shp_files[0][:-4]
-        names = {name.lower(): name for name in archive.namelist()}
-        def component(ext):
-            return BytesIO(archive.read(names[(stem + ext).lower()]))
-        with shapefile.Reader(shp=component(".shp"), shx=component(".shx"),
-                              dbf=component(".dbf"), encodingErrors="replace") as reader:
-            for record in reader.iterRecords():
-                fields = record.as_dict()
-                zone_id = f"{str(fields['STATE']).strip()}Z{str(fields['ZONE']).strip().zfill(3)}"
-                if zone_id not in by_id:
-                    continue
-                geometry = reader.shape(record.oid).__geo_interface__
-                if not polygons(geometry):
-                    continue
-                for url in by_id[zone_id]:
-                    result[url] = geometry
+    for feature in feed["features"]:
+        zone_id = (feature.get("properties") or {}).get("state_zone")
+        geometry = feature.get("geometry")
+        if zone_id not in ids or not is_zone_geometry(geometry):
+            continue
+        if zone_id in result:
+            geometry = {"type": "MultiPolygon", "coordinates": [
+                *polygons(result[zone_id]), *polygons(geometry)]}
+        result[zone_id] = geometry
     return result
 
 
-def build_snapshot(region, feeds, zones, now, gis_zones=None):
+def gis_zone_fallback(urls):
+    """Match live forecast/public (8) and fire (9) exact zones, in batches of 32."""
+    by_layer = {}
+    for url in urls:
+        key = gis_zone_key(url)
+        if key:
+            layer, zone_id = key
+            by_layer.setdefault(layer, {}).setdefault(zone_id, []).append(url)
+    batches = []
+    for layer, by_id in by_layer.items():
+        ids = sorted(by_id)
+        for i in range(0, len(ids), 32):
+            batches.append((layer, tuple(ids[i:i + 32])))
+
+    def fetch_batch(batch):
+        layer, ids = batch
+        return read_gis_zone_response(get_json(gis_zone_query(layer, ids)), ids)
+
+    results, _ = fetch_many(batches, fetch_batch, workers=2)
+    recovered = {}
+    for (layer, _), result in results.items():
+        for zone_id, geometry in result.items():
+            for url in by_layer[layer][zone_id]:
+                recovered[url] = geometry
+    return recovered
+
+
+def build_snapshot(region, feeds, zones, now, gis_zones=None, evaluated_at=None):
     gis_zones = gis_zones or set()
+    evaluated_at = evaluated_at or now
     bbox, states, codes = REGIONS[region]
     fips = set(codes.split())
-    # Deduplicate alerts issued for multiple states.
-    by_id, source_states = {}, {}
-    for state in states:
-        for feature in feeds[state][0]:
-            p = feature["properties"]
-            if is_public(feature) and is_unexpired(feature, now):
-                by_id[p["id"]] = feature
-                source_states.setdefault(p["id"], set()).add(state)
-
     matched, unresolved = [], set()
-    for alert_id, feature in sorted(by_id.items()):
-        geometry = feature.get("geometry")
-        county = county_matches(feature, fips)
-        missing = []
+    for feature, sources in relevant_alerts(region, feeds):
+        alert_id = feature["properties"]["id"]
+        native = is_zone_geometry(feature.get("geometry"))
+        geometry = feature.get("geometry") if native else None
+        county = county_matches(feature, fips, region)
         gis_used = []
-        if not polygons(geometry):
+        incomplete = False
+        if not native:
             urls = feature["properties"].get("affectedZones") or []
-            missing = [url for url in urls if url not in zones]
-            gis_used = sorted(set(urls) & gis_zones)
-            merged = [p for url in urls if url in zones for p in polygons(zones[url])]
+            missing = [url for url in urls if not is_zone_geometry(zones.get(url))]
+            incomplete = bool(missing) or not urls
+            gis_used = sorted({url for url in urls if url in gis_zones and is_zone_geometry(zones.get(url))})
+            # Match live mergeZones: preserve every part in affectedZones order.
+            merged = [p for url in urls if is_zone_geometry(zones.get(url)) for p in polygons(zones[url])]
             geometry = {"type": "MultiPolygon", "coordinates": merged} if merged else None
-            # A failed zone could potentially intersect this region. Flag uncertainty
-            # even when the available pieces do not intersect.
-            unresolved.update(missing)
-            if not urls and county:
-                unresolved.add(f"alert:{alert_id}")
-        incomplete = bool(missing) or (not geometry and county)
-        if overlaps(geometry, bbox) or (county and (incomplete or not geometry)):
+            if incomplete and (county or region in BBOX_REGIONS):
+                unresolved.update(missing if urls else [f"alert:{alert_id}"])
+        visible = geometry and (overlaps(geometry, bbox) if region in BBOX_REGIONS else touches_region(geometry, bbox))
+        if (visible or (county and (incomplete or not geometry))) and is_unexpired(feature, evaluated_at):
             matched.append({
                 **feature,
                 "geometry": geometry,
                 "archive": {
-                    "geometrySource": "nws-alert" if polygons(feature.get("geometry")) else
+                    "geometrySource": "nws-alert" if native else
                                       "nws-zones-gis" if gis_used else
                                       "nws-zones" if geometry else "unavailable",
-                    **({"gisZoneUrls": gis_used, "gisZoneDataset": PUBLIC_ZONE_ZIP,
-                        "gisZoneDatasetUrl": PUBLIC_ZONE_URL} if gis_used else {}),
+                    **({"gisZoneUrls": gis_used, "gisZoneDataset": "nws-reference-map",
+                        "gisZoneDatasetUrl": GIS_BASE} if gis_used else {}),
                     "geometryIncomplete": incomplete,
-                    "sourceStates": sorted(source_states[alert_id]),
+                    "sourceStates": sources,
                 },
             })
     return {
@@ -290,6 +347,7 @@ def build_snapshot(region, feeds, zones, now, gis_zones=None):
             "region": region,
             "snapshotHour": now.strftime("%Y-%m-%dT%H:00:00Z"),
             "collectedAt": now.isoformat(),
+            "alertEvaluatedAt": evaluated_at.isoformat(),
             "source": f"{NWS}/alerts/active",
             "stateFetchedAt": {state: feeds[state][1] for state in states},
             "bbox": list(bbox),
@@ -344,28 +402,26 @@ def collect_alerts(root, now, regions):
     states = sorted({state for region in regions for state in REGIONS[region][1]})
     feeds, errors = fetch_many(states, get_state)
     eligible = [region for region in regions if all(state in feeds for state in REGIONS[region][1])]
-    # Shared California feed and shared zone URLs are fetched only once per run.
-    urls = sorted({
-        url for state in {s for r in eligible for s in REGIONS[r][1]}
-        for feature in feeds[state][0]
-        if is_public(feature) and is_unexpired(feature, now) and not polygons(feature.get("geometry"))
+    evaluated_at = utc_now()
+    # Only resolve zone URLs relevant under the same filters as the live site.
+    # Shared California feed and shared zone URLs are fetched once per run.
+    urls = list(dict.fromkeys(
+        url for region in eligible
+        for feature, _ in relevant_alerts(region, feeds)
+        if not is_zone_geometry(feature.get("geometry"))
         for url in feature["properties"].get("affectedZones") or []
-    })
+    ))
     zones, zone_errors = fetch_many(urls, get_zone, workers=6)
-    gis = {}
-    if zone_errors:
-        try:
-            gis = public_zone_fallback(zone_errors)
-            zones.update(gis)
-            print(f"Recovered {len(gis)} zone geometries from official NWS GIS")
-        except Exception as exc:
-            print(f"WARNING: NWS GIS fallback unavailable: {exc}", file=sys.stderr)
+    gis = gis_zone_fallback(zone_errors) if zone_errors else {}
+    zones.update(gis)
+    if gis:
+        print(f"Recovered {len(gis)} zone geometries from operational NWS GIS")
     failed = bool(errors)
     for region in regions:
         if region not in eligible:
             print(f"Skipping {region}: incomplete state feeds", file=sys.stderr)
             continue
-        payload = build_snapshot(region, feeds, zones, now, set(gis))
+        payload = build_snapshot(region, feeds, zones, now, set(gis), evaluated_at)
         save_snapshot(root, region, "alerts", now, payload)
         if payload["archive"]["geometryIncomplete"]:
             # Preserve the quality flag but do not fail a saved snapshot solely

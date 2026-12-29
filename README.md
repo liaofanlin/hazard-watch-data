@@ -26,6 +26,30 @@ Additional hazard data may be included in the future.
 This repository supports the development of the Hazard Watch
 History View, historical event analysis, and verification.
 
+### NWS alert snapshots
+
+New alert snapshots use the same regional event/coverage filters as the live
+Hazard Watch `src/lib/api/nws.ts`. Native alert polygons are kept as provided
+by NWS. Zone-based alerts use the NWS zone API first, then the same operational
+NWS reference map as `src/lib/api/nwsZoneGis.ts`: public/forecast zones (layer
+8), fire-weather zones (layer 9), and exact zone identifiers. Multiple polygon
+parts are preserved in affected-zone order without union, simplification, or
+topology repair.
+
+The archive retains raw NWS properties and records fallback provenance,
+incomplete geometry, state fetch timestamps, and `archive.alertEvaluatedAt`.
+Existing snapshots are unchanged. State feeds must all succeed for a region
+to be archived; the collector follows pagination rather than silently losing
+later pages. Live caching and independent collection times can still change
+which alerts and zone versions are observed. Keep the filter and geometry
+rules aligned if the live implementation changes.
+
+Run an alert-only collection into a temporary directory:
+
+```bash
+python3 scripts/collect_data.py --types alerts --regions dc-baltimore --output-dir /tmp/hazard-watch-alert-test
+```
+
 ### River gauge snapshots
 
 Each region's `gauges/YYYY/MM/DD/YYYYMMDD-HHMMUTC.json` contains the
