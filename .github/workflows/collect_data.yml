@@ -26,11 +26,26 @@ jobs:
           python-version: '3.12'
       - name: Run collector tests
         run: python -m unittest discover -s tests
+      - name: Check archive month
+        id: month
+        run: |
+          archive_date="$(date -u +%F)"
+          case "$archive_date" in
+            2026-12-*|2027-01-01|2027-01-02)
+              echo "active=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "active=false" >> "$GITHUB_OUTPUT"
+              echo "Outside December 2026 archive period. Skipping collection."
+              ;;
+          esac
       - name: Collect data
         id: collect
+        if: steps.month.outputs.active == 'true'
         continue-on-error: true
         run: python scripts/collect_data.py
       - name: Commit and push collected data
+        if: steps.month.outputs.active == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

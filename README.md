@@ -1,6 +1,16 @@
-# Hazard Watch Data
+# Hazard Watch Data - December 2026
 
-Historical data archive for Hazard Watch.
+Historical data archive for Hazard Watch for December 2026.
+
+## Archive Period
+
+- End: January 3, 2027, 00:00 UTC (exclusive)
+- Grace period: January 1-2, 2027 (48 hours)
+- Collection frequency: every three hours
+
+## Related Archives
+
+- [January 2027](https://github.com/liaofanlin/hazard-watch-data-2027-01)
 
 ## Regions
 
